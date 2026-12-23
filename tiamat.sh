@@ -165,7 +165,7 @@ tiamat_normal_elements+=( # start + end with nested content
   table thead tbody tfoot caption col colgroup
   tr th td
   # inline
-  span a i b emph strong
+  span a i b em strong
   code
 )
 tiamat_void_elements+=( # just a start tag
@@ -252,7 +252,9 @@ function tiamat::log {
     indent+='  '
   done
 
-  printf '[tiamat %5d]%s %s\n' "$BASHPID" "$indent" "$*" >& "$tiamat_stderr"
+  printf '[tiamat %5d' "$BASHPID" >& "$tiamat_stderr"
+  [[ "$tiamat_verbose" ]] && printf ' %s:%-4d' "${BASH_SOURCE[1]}" "${BASH_LINENO[1]}" >& "$tiamat_stderr"
+  printf ']%s %s\n' "$indent" "$*" >& "$tiamat_stderr"
 }
 
 function tiamat::loggroup {
@@ -332,6 +334,7 @@ function tiamat::command_not_found {
 function tiamat::strict {
   set -e
   set -o errtrace
+  set -o pipefail
   set -u
   function command_not_found_handle {
     tiamat::command_not_found "$@" || return "$?"
@@ -344,6 +347,7 @@ function tiamat::strict {
 function tiamat::unstrict {
   set +e
   set +o errtrace
+  set +o pipefail
   set +u
   unset -f command_not_found_handle || :
   trap - ERR
@@ -352,6 +356,24 @@ function tiamat::unstrict {
 
 # enter strict mode asap if we're not sourced by someone else
 [[ ! "$tiamat_sourced" ]] && tiamat::strict
+
+# clean exit
+function tiamat::exit {
+  local stat=$?
+  tiamat::unstrict
+  exit "$stat"
+}
+
+# Call at the start of a subshell in order to propagate errors to the parent
+# This is needed for <() subshells because they have no error propagation
+function tiamat::propagate_to {
+  tiamat_propagate_pid=$BASHPID
+}
+function tiamat::propagate_from {
+  trap 'tiamat::backtrace 1; kill -TERM $tiamat_propagate_pid' ERR
+}
+# Default propagate to the root process
+tiamat::propagate_to
 
 # clean up jobs and get ready to exit
 # should only be called by root process
@@ -420,6 +442,9 @@ function tiamat::require_tool {
 function tiamat::extern {
   tiamat::verbose "running external command: $*"
   command "$@"
+  local stat=$?
+  tiamat::verbose "command exited with $stat"
+  return "$stat"
 }
 
 # prefix all lines of stdin with a string for logging
@@ -462,9 +487,9 @@ function tiamat::time {
   exec {tmpstdout}>&1 {tmpstderr}>&2
 
   TIMEFORMAT='%R'
-  # shellcheck disable=SC2261 # time is just weird like that
   local status=0
   tiamat::verbose time_pre
+  # shellcheck disable=SC2261 # sorry shellcheck, time is just weird like that
   { time "$@" >& "$tmpstdout" 2>& "$tmpstderr"; } 2> "$tmp" || status=$?
   tiamat::verbose time_post
 
@@ -720,7 +745,7 @@ function tiamat::sass {
   # tiamat::require_tool sass 'building inline sass'
 
   tiamat::argcat "$@" |
-    tiamat::extern "${tiamat_sass_cmd[@]}" --stdin "${tiamat_sass_args[@]}" |
+    tiamat::extern "${tiamat_sass_cmd[@]}" "${tiamat_sass_args[@]}" --stdin |
     tiamat::rawtag style
 }
 
@@ -922,39 +947,6 @@ function tiamat::popd {
 
 # sourcing and frontmatter
 
-# strip frontmatter from between '---' tags for markup files and pipe out
-# frontmatter -> stderr, content -> stdout
-function tiamat::read_frontmatter {
-  local srcfile=$1
-  # ENDPARAMS
-
-  awk '
-    # begin only on line 1
-    # TODO: intial blanks?
-    NR == 1 && $0 == "---" {
-      fm = 1
-      next
-    }
-
-    fm && $0 == "---" {
-      fm = 0
-      next
-    }
-
-    {
-      if (fm)
-        print $0 > "/dev/stderr"
-      else
-        print $0 > "/dev/stdout"
-    }
-
-    # if not closed, error
-    END {
-      exit fm
-    }
-  ' "$(tiamat::srcpath "$srcfile")" || return $?
-}
-
 # mkdir's the parent dirs of a given file
 function tiamat::mkparents {
   local path=$1
@@ -985,7 +977,38 @@ function tiamat::shadow_split {
   local shadowpath
   shadowpath=$(tiamat::shadow_path "$srcpath")
   tiamat::mkparents "$shadowpath" || tiamat::assert
-  tiamat::read_frontmatter "$path" 2> "$shadowpath.frontmatter" > "$shadowpath"
+
+  # strip frontmatter from between '---' tags
+  awk \
+    -v shadowpath="$shadowpath" \
+    '
+    # begin only on line 1
+    # TODO: intial blanks?
+    NR == 1 && $0 == "---" {
+      fm = 1
+      next
+    }
+
+    fm && $0 == "---" {
+      fm = 0
+      next
+    }
+
+    fm {
+      print $0 > (shadowpath ".frontmatter")
+      next
+    }
+
+    !fm {
+      print $0 > shadowpath
+      next
+    }
+
+    # if not closed, error
+    END {
+      exit fm
+    }
+  ' "$(tiamat::srcpath "$srcfile")"
 }
 
 # source depth: if 0, we know we're running as the root template so
@@ -1008,11 +1031,14 @@ function tiamat::source {
   [[ -d "$path" ]] && path=$(tiamat::index "$srcpath")
 
   tiamat_sourcedepth=$(( tiamat_sourcedepth + 1 ))
-  tiamat::pushd "$srcpath"
   tiamat::verbose "source $srcpath"
   case "$srcpath" in
 
-    *.sh ) builtin source "$path" "$@" ;;
+    *.sh )
+      tiamat::pushd "$srcpath"
+      builtin source "$path" "$@"
+      tiamat::popd
+    ;;
 
     *.adoc | *.md )
       local shadowpath
@@ -1020,11 +1046,12 @@ function tiamat::source {
       shadowpath=$(tiamat::shadow_path "$srcpath")
       tiamat::verbose "frontmatter at $shadowpath.frontmatter"
       # ignore status (if there's an actual error it should fail past this)
+      tiamat::pushd "$srcpath"
       builtin source "$shadowpath.frontmatter" "$@" || :
+      tiamat::popd
     ;;
   esac
 
-  tiamat::popd
   tiamat_sourcedepth=$(( tiamat_sourcedepth - 1 ))
 }
 
@@ -1037,12 +1064,14 @@ function tiamat::extract {
   # ENDPARAMS
   shift
 
+  tiamat::propagate_to
   local i
   while IFS= read -rd $'\0' i; do
     declare -n ref=${1%%=*}
     ref=$i
     shift
   done < <(
+    tiamat::propagate_from
     tiamat::source "$srcfile"
     local tiamat_var
     for tiamat_var in "$@"; do
@@ -1389,13 +1418,14 @@ function tiamat::build_file_deps {
   if [[ -e "$realsrc" ]]; then
     tiamat::loggroup "detected change in $srcfile, rebuilding dependents ..."
     # tiamat::log "${tiamat_dependencies[@]}"
-    [[ "$realsrc" = "$tiamat_source_path/"* ]] &&
+    [[ "$realsrc" = "$tiamat_source_path/"* ]] && {
       local status=0
       tiamat::build_file "$srcfile" || status=$?
       if [[ "$status" -ne 0 ]]; then
         tiamat::endgroup
         return "$status"
       fi
+    }
 
     local dependent
     for dependent in "${!tiamat_dependencies[@]}"; do
@@ -1586,8 +1616,8 @@ if [[ ! "$tiamat_sourced" ]]; then
     version ) tiamat::show_version "$@" ;;
     help    ) tiamat::show_usage 0 ;;
 
-    build   ) tiamat::build_site "$@" || exit ;;
-    serve   ) tiamat::serve_site "$@" || exit ;;
+    build   ) tiamat::build_site "$@" || tiamat::exit ;;
+    serve   ) tiamat::serve_site "$@" || tiamat::exit ;;
 
     *       ) tiamat::show_usage 1 ;;
   esac

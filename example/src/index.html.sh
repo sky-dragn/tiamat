@@ -1,3 +1,4 @@
+#shellcheck shell=bash disable=SC2283,SC2034
 sourcedep //template.sh
 
 title='the homepage'
