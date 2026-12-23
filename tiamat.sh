@@ -165,7 +165,9 @@ tiamat_normal_elements+=( # start + end with nested content
   table thead tbody tfoot caption col colgroup
   tr th td
   # inline
-  span a i b em strong
+  span a
+  i b u
+  em strong ins del sup sub
   code
 )
 tiamat_void_elements+=( # just a start tag
