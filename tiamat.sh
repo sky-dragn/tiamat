@@ -837,6 +837,42 @@ function tiamat::stripext {
   echo "${path%%.*([^/])}"
 }
 
+# normalize path by removing . and .. segments (but don't resolve links)
+function tiamat::normalize_path {
+  local path=$1
+  # ENDPARAMS
+
+  printf '%s' "$path" | awk '
+    BEGIN {
+      RS = "/"
+    }
+
+    $0 == ".." {
+      if (n == 0)
+        exit 1
+      n--
+      next
+    }
+
+    $0 == "." {
+      next
+    }
+
+    {
+      n++
+      a[n] = $0
+    }
+
+    END {
+      for (i = 1; i <= n; i++) {
+        printf "%s", a[i]
+        if (i < n)
+          printf "/"
+      }
+    }
+  '
+}
+
 # resolves a source path into an absolute filesystem path
 # absolute and relative paths -> resolved like normal
 # // paths -> relative to $tiamat_root_path
@@ -867,14 +903,14 @@ function tiamat::to_srcpath {
 
 # resolves an output path into an absolute filesystem path
 # relative paths -> relative to current dir's output path
-# absolute paths -> relative to $tiamat_build
+# absolute paths -> relative to $tiamat_output_path
 function tiamat::outpath {
   local outpath=$1
   # ENDPARAMS
 
   case "$outpath" in
-    /* ) realpath -s -- "$tiamat_output_path$outpath" ;;
-    *  ) realpath -s -- "$tiamat_output_path/$(realpath -s --relative-to "$tiamat_source_path" -- "$outpath")" ;;
+    /* ) tiamat::normalize_path "$tiamat_output_path$outpath" ;;
+    *  ) tiamat::normalize_path "$tiamat_output_path/$(realpath -s --relative-to "$tiamat_source_path" -- "$outpath")" ;;
   esac
 }
 
